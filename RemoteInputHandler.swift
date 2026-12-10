@@ -247,17 +247,19 @@ class RemoteInputHandler {
             if holdCapableButtons.contains(button) {
                 if pressed {
                     if let stale = heldKeys.removeValue(forKey: button) {
-                        postKey(keyCode: stale.keyCode, flags: [], keyDown: false)
+                        postCombo(keyCode: stale.keyCode, flags: stale.flags, keyDown: false)
                     }
-                    postKey(keyCode: keyCode, flags: flags, keyDown: true)
+                    postCombo(keyCode: keyCode, flags: flags, keyDown: true)
                     heldKeys[button] = (keyCode, flags)
                 } else if let held = heldKeys.removeValue(forKey: button) {
-                    postKey(keyCode: held.keyCode, flags: [], keyDown: false)
+                    postCombo(keyCode: held.keyCode, flags: held.flags, keyDown: false)
                 }
                 return
             }
             guard pressed else { return }
-            sendKey(keyCode, flags: flags)
+            postCombo(keyCode: keyCode, flags: flags, keyDown: true)
+            usleep(10000)
+            postCombo(keyCode: keyCode, flags: flags, keyDown: false)
         case .builtin(let action):
             if action.requiresHold {
                 handleHoldAction(action, button: button, pressed: pressed)
@@ -341,7 +343,7 @@ class RemoteInputHandler {
     /// Called on device removal to avoid stuck modifiers if the remote disconnects mid-hold.
     private func releaseAllHeldKeys() {
         for (_, held) in heldKeys {
-            postKey(keyCode: held.keyCode, flags: [], keyDown: false)
+            postCombo(keyCode: held.keyCode, flags: held.flags, keyDown: false)
         }
         heldKeys.removeAll()
         buttonState.removeAll()
@@ -354,6 +356,39 @@ class RemoteInputHandler {
         let event = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(keyCode), keyDown: keyDown)
         event?.flags = flags
         event?.post(tap: .cghidEventTap)
+    }
+
+    /// Right-side modifier keys for a combo's flags, in press order. A custom key like
+    /// Control+F13 must press the modifier as its own key event, as a keyboard does:
+    /// apps that match shortcuts by key code (Wispr Flow records Control+F13 as
+    /// F13 + Right Control) ignore a flag set on the main key alone.
+    private static let comboModifiers: [(flag: CGEventFlags, keyCode: Int)] = [
+        (.maskControl, kVK_RightControl),
+        (.maskAlternate, kVK_RightOption),
+        (.maskShift, kVK_RightShift),
+        (.maskCommand, kVK_RightCommand),
+    ]
+
+    /// Press (modifiers, then key) or release (key, then modifiers) a key combo.
+    /// For a combo without modifiers this is exactly one postKey call.
+    private func postCombo(keyCode: Int, flags: CGEventFlags, keyDown: Bool) {
+        let mods = Self.comboModifiers.filter { flags.contains($0.flag) }
+        let extra = flags.subtracting(CGEventFlags(Self.comboModifiers.map { $0.flag }))
+        if keyDown {
+            var held: CGEventFlags = []
+            for mod in mods {
+                held.insert(mod.flag)
+                postKey(keyCode: mod.keyCode, flags: held, keyDown: true)
+            }
+            postKey(keyCode: keyCode, flags: flags, keyDown: true)
+        } else {
+            var held = flags.subtracting(extra)
+            postKey(keyCode: keyCode, flags: flags, keyDown: false)
+            for mod in mods.reversed() {
+                held.remove(mod.flag)
+                postKey(keyCode: mod.keyCode, flags: held, keyDown: false)
+            }
+        }
     }
 
     private func sendKey(_ keyCode: Int, flags: CGEventFlags = []) {
